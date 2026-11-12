@@ -63,13 +63,16 @@ pub mod kubernetes {
             let doc = &source.yaml;
             let api_version = string_of(doc.get("apiVersion"));
             let kind = string_of(doc.get("kind"));
-            // TODO: don't bail on missing metadata
-            let name = string_of(doc.get("metadata")?.get("name"));
+            let metadata = doc.get("metadata");
+
+            let name = metadata.and_then(|m| m.get("name"));
+            let namespace = metadata.and_then(|m| m.get("namespace"));
 
             let fields = Fields::default()
                 .with("api_version", api_version)
                 .with("kind", kind)
-                .with("metadata.name", name);
+                .with("metadata.name", string_of(name))
+                .with("metadata.namespace", string_of(namespace));
             Some(fields)
         })
     }
