@@ -115,7 +115,7 @@ fn max_width(argument: Option<u16>) -> u16 {
     };
 
     // Go through this number at some ppint
-    raw - 10
+    raw.saturating_sub(10)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -205,8 +205,7 @@ fn setup_logging(verbosity: usize) -> Result<(), anyhow::Error> {
     base_config = match verbosity {
         0 => base_config.level(log::LevelFilter::Warn),
         1 => base_config.level(log::LevelFilter::Debug),
-        2 => base_config.level(log::LevelFilter::Trace),
-        _ => unreachable!("verbosity > 3"),
+        _ => base_config.level(log::LevelFilter::Trace),
     };
     base_config.chain(std::io::stderr()).apply()?;
 
