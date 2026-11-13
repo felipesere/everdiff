@@ -1,4 +1,4 @@
-use similar::{ChangeTag, TextDiff};
+use similar::{Algorithm, ChangeTag, DiffOp, TextDiff, capture_diff_slices};
 
 /// A part of an inline diff, with text and whether it should be emphasized (highlighted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +95,72 @@ pub(crate) fn compute_inline_diff(left: &str, right: &str) -> (Vec<InlinePart>, 
     (left_parts, right_parts)
 }
 
+/// Parts for each line of a string. `None` marks a line that is unchanged.
+pub(crate) type InlineLines = Vec<Option<Vec<InlinePart>>>;
+
+fn whole_line(line: &str) -> Vec<InlinePart> {
+    vec![InlinePart {
+        text: line.to_string(),
+        emphasized: true,
+    }]
+}
+
+/// Like [`compute_inline_diff`] but aware of line breaks, so that multi-line strings
+/// (such as block scalars) can be rendered one source line at a time.
+///
+/// Lines are first matched up with each other. Lines that were replaced by a counterpart get
+/// a character-level diff, lines without a counterpart are emphasised in full and
+/// unchanged lines are `None`.
+pub(crate) fn compute_inline_diff_lines(left: &str, right: &str) -> (InlineLines, InlineLines) {
+    let old: Vec<&str> = left.lines().collect();
+    let new: Vec<&str> = right.lines().collect();
+
+    let mut left_lines: InlineLines = vec![None; old.len()];
+    let mut right_lines: InlineLines = vec![None; new.len()];
+
+    for op in capture_diff_slices(Algorithm::Myers, &old, &new) {
+        match op {
+            DiffOp::Equal { .. } => {}
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                for idx in old_index..old_index + old_len {
+                    left_lines[idx] = Some(whole_line(old[idx]));
+                }
+            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for idx in new_index..new_index + new_len {
+                    right_lines[idx] = Some(whole_line(new[idx]));
+                }
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                let paired = old_len.min(new_len);
+                for offset in 0..paired {
+                    let (l, r) =
+                        compute_inline_diff(old[old_index + offset], new[new_index + offset]);
+                    left_lines[old_index + offset] = Some(l);
+                    right_lines[new_index + offset] = Some(r);
+                }
+                for idx in old_index + paired..old_index + old_len {
+                    left_lines[idx] = Some(whole_line(old[idx]));
+                }
+                for idx in new_index + paired..new_index + new_len {
+                    right_lines[idx] = Some(whole_line(new[idx]));
+                }
+            }
+        }
+    }
+
+    (left_lines, right_lines)
+}
+
 /// Extract the YAML prefix (indentation + key + colon + space) from a line.
 /// For "  image: registry.k8s.io/kube-proxy:v1.33.1", returns "  image: "
 /// For "    - value", returns "    - "
@@ -115,7 +181,7 @@ pub(crate) fn extract_yaml_prefix(line: &str) -> &str {
 mod tests {
     use crate::inline_diff::InlinePart;
 
-    use super::compute_inline_diff;
+    use super::{compute_inline_diff, compute_inline_diff_lines};
 
     /// Reconstructs the parts putting `[...]` around emphasised parts
     fn reconstruct(parts: &[InlinePart]) -> String {
@@ -176,6 +242,53 @@ mod tests {
 
         assert_eq!(left_reconstructed, "same");
         assert_eq!(right_reconstructed, "same");
+    }
+
+    #[test]
+    fn multi_line_change_is_diffed_line_by_line() {
+        let left = "server:\n  port: 8080\npool:\n  max: 20\n";
+        let right = "server:\n  port: 8080\npool:\n  max: 75\n";
+
+        let (left_lines, right_lines) = compute_inline_diff_lines(left, right);
+
+        let render = |lines: &[Option<Vec<InlinePart>>]| -> Vec<Option<String>> {
+            lines
+                .iter()
+                .map(|l| l.as_deref().map(reconstruct))
+                .collect()
+        };
+
+        assert_eq!(
+            render(&left_lines),
+            vec![None, None, None, Some("  max: [20]".to_string())]
+        );
+        assert_eq!(
+            render(&right_lines),
+            vec![None, None, None, Some("  max: [75]".to_string())]
+        );
+    }
+
+    #[test]
+    fn multi_line_addition_and_removal_emphasise_whole_lines() {
+        let left = "a\nb\nc\n";
+        let right = "a\nc\nd\n";
+
+        let (left_lines, right_lines) = compute_inline_diff_lines(left, right);
+
+        assert_eq!(
+            left_lines
+                .iter()
+                .map(|l| l.as_deref().map(reconstruct))
+                .collect::<Vec<_>>(),
+            vec![None, Some("[b]".to_string()), None]
+        );
+        assert_eq!(
+            right_lines
+                .iter()
+                .map(|l| l.as_deref().map(reconstruct))
+                .collect::<Vec<_>>(),
+            vec![None, None, Some("[d]".to_string())]
+        );
     }
 
     #[test]

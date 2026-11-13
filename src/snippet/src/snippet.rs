@@ -13,7 +13,7 @@ use everdiff_line::Line;
 use everdiff_multidoc::source::YamlSource;
 use saphyr::{MarkedYamlOwned, YamlDataOwned};
 
-use crate::inline_diff::{InlinePart, compute_inline_diff, extract_yaml_prefix};
+use crate::inline_diff::{InlineLines, InlinePart, compute_inline_diff_lines, extract_yaml_prefix};
 use crate::node::node_in;
 
 #[derive(Clone)]
@@ -918,9 +918,9 @@ mod test_gap_start {
 pub fn render_difference(
     ctx: &RenderContext,
     path_to_change: Option<NonEmptyPath>,
-    left: MarkedYamlOwned,
+    left_yaml: MarkedYamlOwned,
     left_doc: &YamlSource,
-    right: MarkedYamlOwned,
+    right_yaml: MarkedYamlOwned,
     right_doc: &YamlSource,
 ) -> String {
     let pair = ColumnPair::new(ctx.max_width);
@@ -930,7 +930,8 @@ pub fn render_difference(
         None => "Changed:".to_string(),
     };
 
-    let (mut left, mut right) = render_changed_pair(ctx, &pair, left, left_doc, right, right_doc);
+    let (mut left, mut right) =
+        render_changed_pair(ctx, &pair, left_yaml, left_doc, right_yaml, right_doc);
 
     let above_filler = left.lines_above.abs_diff(right.lines_above);
     let below_filler = left.lines_below.abs_diff(right.lines_below);
@@ -972,7 +973,7 @@ fn render_changed_pair(
         left.data
             .as_str()
             .zip(right.data.as_str())
-            .map(|(l, r)| compute_inline_diff(l, r))
+            .map(|(l, r)| compute_inline_diff_lines(l, r))
             .unzip()
     } else {
         (None, None)
@@ -991,7 +992,7 @@ fn render_changed_snippet(
     source: &YamlSource,
     mut column: Column,
     changed_yaml: MarkedYamlOwned,
-    inline_parts: Option<Vec<InlinePart>>,
+    inline_lines: Option<InlineLines>,
 ) -> Rendered {
     let start_line_of_document = source.yaml.span.start.line();
 
@@ -1012,13 +1013,16 @@ fn render_changed_snippet(
         .iter()
         .zip(start..end)
         .map(|(line, line_nr)| {
-            if line_nr == changed_line
-                && let Some(parts) = &inline_parts
+            // A multi-line value (e.g. a block scalar) spans several source lines, each of
+            // which has its own inline parts, starting at the line of the change.
+            if let Some(lines) = &inline_lines
+                && let Some(offset) = line_nr.checked_sub(changed_line)
+                && let Some(Some(parts)) = lines.get(offset)
             {
-                let prefix = extract_yaml_prefix(line);
+                let prefix = prefix_before_value(line, parts);
                 return format_with_inline_highlights(line_nr, prefix, parts, ctx.theme.clone());
             }
-            let highlight = if line_nr == changed_line {
+            let highlight = if line_nr == changed_line && inline_lines.is_none() {
                 changed.clone()
             } else {
                 dimmed.clone()
@@ -1031,6 +1035,16 @@ fn render_changed_snippet(
         content: column,
         lines_above,
         lines_below,
+    }
+}
+
+/// The part of `line` in front of the value that `parts` highlight.
+/// For a continuation line of a block scalar that is just the indentation.
+fn prefix_before_value<'a>(line: &'a str, parts: &[InlinePart]) -> &'a str {
+    let value_len: usize = parts.iter().map(|p| p.text.len()).sum();
+    match line.len().checked_sub(value_len) {
+        Some(at) if value_len > 0 && line.is_char_boundary(at) => &line[..at],
+        _ => extract_yaml_prefix(line),
     }
 }
 
@@ -1192,6 +1206,52 @@ mod test {
             │   2 │ [dim]  [/][yellow]name[/][dim]: [/][yellow]S[/][dim]t[/][yellow]eve E.[/][dim] Anderson[/] │   2 │ [dim]  [/][yellow]name[/][dim]: [/][yellow]Rober[/][dim]t Anderson[/] 
             │   3 │ [dim]  age: 12                      [/] │   3 │ [dim]  age: 12                      [/] "#]]
         .assert_eq(content.as_str());
+    }
+
+    #[test]
+    fn word_wise_diff_in_block_scalar_keeps_one_row_per_line() {
+        let left_doc = yaml_source(indoc! {r#"
+            data:
+              application.yaml: |
+                server:
+                  port: 8080
+                pool:
+                  max: 20
+        "#});
+
+        let right_doc = yaml_source(indoc! {r#"
+            data:
+              application.yaml: |
+                server:
+                  port: 8080
+                pool:
+                  max: 75
+        "#});
+
+        let mut differences = diff(Context::default(), &left_doc.yaml, &right_doc.yaml);
+
+        let first = differences.remove(0);
+        let Difference::Changed { path, left, right } = first else {
+            panic!("Should have gotten a Change");
+        };
+
+        // `ctx()` has `word_wise_diff: true`
+        let content = render_difference(&ctx(), path, left, &left_doc, right, &right_doc);
+
+        // Every row after the title must start with a line-number gutter. The
+        // newlines inside the block scalar currently leak into a single row and
+        // produce rows like `  port: 8080` that have no gutter at all.
+        let rows_without_gutter: Vec<_> = content
+            .lines()
+            .skip_while(|row| !row.starts_with('│'))
+            .filter(|row| !row.starts_with('│'))
+            .collect();
+
+        assert_eq!(
+            rows_without_gutter,
+            Vec::<&str>::new(),
+            "rendered output:\n{content}"
+        );
     }
 
     #[test]
