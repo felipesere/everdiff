@@ -996,9 +996,18 @@ fn render_changed_snippet(
 ) -> Rendered {
     let start_line_of_document = source.yaml.span.start.line();
 
-    let lines: Vec<_> = source.content.lines().map(|s| s.to_string()).collect();
+    let lines: Vec<_> = source.content.lines().collect();
 
-    let changed_line = changed_yaml.span.start.line() - start_line_of_document;
+    // Where the value starts; `inline_lines` are indexed relative to this line.
+    let value_line = changed_yaml.span.start.line() - start_line_of_document;
+    // Inside a multi-line value the change may be far from its start, so
+    // center the context window on the first line that actually differs.
+    let changed_line = value_line
+        + inline_lines
+            .as_ref()
+            .and_then(|lines| lines.iter().position(Option::is_some))
+            .unwrap_or(0);
+
     let start = changed_line.saturating_sub(ctx.lines_before);
     // Slice indexing is exclusive at the end, so +1 to include `lines_after` lines after the change
     let end = min(changed_line + ctx.lines_after + 1, lines.len());
@@ -1016,7 +1025,7 @@ fn render_changed_snippet(
             // A multi-line value (e.g. a block scalar) spans several source lines, each of
             // which has its own inline parts, starting at the line of the change.
             if let Some(lines) = &inline_lines
-                && let Some(offset) = line_nr.checked_sub(changed_line)
+                && let Some(offset) = line_nr.checked_sub(value_line)
                 && let Some(Some(parts)) = lines.get(offset)
             {
                 let prefix = prefix_before_value(line, parts);
@@ -1027,7 +1036,7 @@ fn render_changed_snippet(
             } else {
                 dimmed.clone()
             };
-            PrefixedLine::numbered(line_nr, Highlighted::new(line, highlight))
+            PrefixedLine::numbered(line_nr, Highlighted::new(*line, highlight))
         })
         .for_each(|l| column.push(l));
 
@@ -1251,6 +1260,56 @@ mod test {
             rows_without_gutter,
             Vec::<&str>::new(),
             "rendered output:\n{content}"
+        );
+    }
+
+    #[test]
+    fn context_window_follows_the_changed_line_inside_a_block_scalar() {
+        // The block scalar starts at `server:`, but the only change is the last line,
+        // well beyond `lines_after` (5) from the start of the scalar.
+        let left_doc = yaml_source(indoc! {r#"
+            data:
+              application.yaml: |
+                server:
+                  port: 8080
+                  host: localhost
+                  tls: true
+                  timeout: 30s
+                  retries: 3
+                  backoff: 2s
+                  user: admin
+                pool:
+                  max: 20
+        "#});
+
+        let right_doc = yaml_source(indoc! {r#"
+            data:
+              application.yaml: |
+                server:
+                  port: 8080
+                  host: localhost
+                  tls: true
+                  timeout: 30s
+                  retries: 3
+                  backoff: 2s
+                  user: admin
+                pool:
+                  max: 75
+        "#});
+
+        let mut differences = diff(Context::default(), &left_doc.yaml, &right_doc.yaml);
+
+        let first = differences.remove(0);
+        let Difference::Changed { path, left, right } = first else {
+            panic!("Should have gotten a Change");
+        };
+
+        // `ctx()` has `word_wise_diff: true`, `lines_before: 5` and `lines_after: 5`
+        let content = render_difference(&ctx(), path, left, &left_doc, right, &right_doc);
+
+        assert!(
+            content.contains("[yellow]20[/]") && content.contains("[yellow]75[/]"),
+            "the changed line should be inside the context window, rendered output:\n{content}"
         );
     }
 
