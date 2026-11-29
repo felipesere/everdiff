@@ -13,7 +13,9 @@ use everdiff_line::Line;
 use everdiff_multidoc::source::YamlSource;
 use saphyr::{MarkedYamlOwned, YamlDataOwned};
 
-use crate::inline_diff::{InlineLines, InlinePart, compute_inline_diff_lines, extract_yaml_prefix};
+use crate::inline_diff::{
+    InlineLines, InlinePart, LineDiff, compute_inline_diff_lines, extract_yaml_prefix,
+};
 use crate::node::node_in;
 
 #[derive(Clone)]
@@ -1005,7 +1007,7 @@ fn render_changed_snippet(
     let changed_line = value_line
         + inline_lines
             .as_ref()
-            .and_then(|lines| lines.iter().position(Option::is_some))
+            .and_then(|lines| lines.iter().position(LineDiff::is_changed))
             .unwrap_or(0);
 
     let start = changed_line.saturating_sub(ctx.lines_before);
@@ -1026,7 +1028,7 @@ fn render_changed_snippet(
             // which has its own inline parts, starting at the line of the change.
             if let Some(lines) = &inline_lines
                 && let Some(offset) = line_nr.checked_sub(value_line)
-                && let Some(Some(parts)) = lines.get(offset)
+                && let Some(parts) = lines.get(offset).and_then(LineDiff::parts)
             {
                 let prefix = prefix_before_value(line, parts);
                 return format_with_inline_highlights(line_nr, prefix, parts, ctx.theme.clone());

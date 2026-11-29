@@ -95,8 +95,37 @@ pub(crate) fn compute_inline_diff(left: &str, right: &str) -> (Vec<InlinePart>, 
     (left_parts, right_parts)
 }
 
-/// Parts for each line of a string. `None` marks a line that is unchanged.
-pub(crate) type InlineLines = Vec<Option<Vec<InlinePart>>>;
+/// What happened to a single line of a multi-line string.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LineDiff {
+    /// The line is the same on both sides.
+    Unchanged,
+    /// The line was replaced by a counterpart; `parts` emphasise what differs within it.
+    Edited(Vec<InlinePart>),
+    /// The line only exists on the right side, so it is emphasised in full.
+    Added(Vec<InlinePart>),
+    /// The line only exists on the left side, so it is emphasised in full.
+    Removed(Vec<InlinePart>),
+}
+
+impl LineDiff {
+    pub(crate) fn is_changed(&self) -> bool {
+        !matches!(self, LineDiff::Unchanged)
+    }
+
+    /// The parts to render, or `None` for an unchanged line.
+    pub(crate) fn parts(&self) -> Option<&[InlinePart]> {
+        match self {
+            LineDiff::Unchanged => None,
+            LineDiff::Edited(parts) | LineDiff::Added(parts) | LineDiff::Removed(parts) => {
+                Some(parts)
+            }
+        }
+    }
+}
+
+/// One [`LineDiff`] for each line of a string.
+pub(crate) type InlineLines = Vec<LineDiff>;
 
 fn whole_line(line: &str) -> Vec<InlinePart> {
     vec![InlinePart {
@@ -110,13 +139,13 @@ fn whole_line(line: &str) -> Vec<InlinePart> {
 ///
 /// Lines are first matched up with each other. Lines that were replaced by a counterpart get
 /// a character-level diff, lines without a counterpart are emphasised in full and
-/// unchanged lines are `None`.
+/// unchanged lines are [`LineDiff::Unchanged`].
 pub(crate) fn compute_inline_diff_lines(left: &str, right: &str) -> (InlineLines, InlineLines) {
     let old: Vec<&str> = left.lines().collect();
     let new: Vec<&str> = right.lines().collect();
 
-    let mut left_lines: InlineLines = vec![None; old.len()];
-    let mut right_lines: InlineLines = vec![None; new.len()];
+    let mut left_lines: InlineLines = vec![LineDiff::Unchanged; old.len()];
+    let mut right_lines: InlineLines = vec![LineDiff::Unchanged; new.len()];
 
     for op in capture_diff_slices(Algorithm::Myers, &old, &new) {
         match op {
@@ -125,14 +154,14 @@ pub(crate) fn compute_inline_diff_lines(left: &str, right: &str) -> (InlineLines
                 old_index, old_len, ..
             } => {
                 for idx in old_index..old_index + old_len {
-                    left_lines[idx] = Some(whole_line(old[idx]));
+                    left_lines[idx] = LineDiff::Removed(whole_line(old[idx]));
                 }
             }
             DiffOp::Insert {
                 new_index, new_len, ..
             } => {
                 for idx in new_index..new_index + new_len {
-                    right_lines[idx] = Some(whole_line(new[idx]));
+                    right_lines[idx] = LineDiff::Added(whole_line(new[idx]));
                 }
             }
             DiffOp::Replace {
@@ -145,14 +174,14 @@ pub(crate) fn compute_inline_diff_lines(left: &str, right: &str) -> (InlineLines
                 for offset in 0..paired {
                     let (l, r) =
                         compute_inline_diff(old[old_index + offset], new[new_index + offset]);
-                    left_lines[old_index + offset] = Some(l);
-                    right_lines[new_index + offset] = Some(r);
+                    left_lines[old_index + offset] = LineDiff::Edited(l);
+                    right_lines[new_index + offset] = LineDiff::Edited(r);
                 }
                 for idx in old_index + paired..old_index + old_len {
-                    left_lines[idx] = Some(whole_line(old[idx]));
+                    left_lines[idx] = LineDiff::Removed(whole_line(old[idx]));
                 }
                 for idx in new_index + paired..new_index + new_len {
-                    right_lines[idx] = Some(whole_line(new[idx]));
+                    right_lines[idx] = LineDiff::Added(whole_line(new[idx]));
                 }
             }
         }
@@ -181,7 +210,7 @@ pub(crate) fn extract_yaml_prefix(line: &str) -> &str {
 mod tests {
     use crate::inline_diff::InlinePart;
 
-    use super::{compute_inline_diff, compute_inline_diff_lines};
+    use super::{LineDiff, compute_inline_diff, compute_inline_diff_lines};
 
     /// Reconstructs the parts putting `[...]` around emphasised parts
     fn reconstruct(parts: &[InlinePart]) -> String {
@@ -251,11 +280,8 @@ mod tests {
 
         let (left_lines, right_lines) = compute_inline_diff_lines(left, right);
 
-        let render = |lines: &[Option<Vec<InlinePart>>]| -> Vec<Option<String>> {
-            lines
-                .iter()
-                .map(|l| l.as_deref().map(reconstruct))
-                .collect()
+        let render = |lines: &[LineDiff]| -> Vec<Option<String>> {
+            lines.iter().map(|l| l.parts().map(reconstruct)).collect()
         };
 
         assert_eq!(
@@ -278,14 +304,14 @@ mod tests {
         assert_eq!(
             left_lines
                 .iter()
-                .map(|l| l.as_deref().map(reconstruct))
+                .map(|l| l.parts().map(reconstruct))
                 .collect::<Vec<_>>(),
             vec![None, Some("[b]".to_string()), None]
         );
         assert_eq!(
             right_lines
                 .iter()
-                .map(|l| l.as_deref().map(reconstruct))
+                .map(|l| l.parts().map(reconstruct))
                 .collect::<Vec<_>>(),
             vec![None, None, Some("[d]".to_string())]
         );
