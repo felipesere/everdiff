@@ -27,6 +27,8 @@ pub fn render_multidoc_diff<W: Write>(
     writer: &mut W,
     max_width: u16,
 ) -> std::io::Result<()> {
+    let differences = filter_differences(differences, ignore_moved, ignore);
+
     if differences.is_empty() {
         writeln!(writer, "No differences found")?;
     }
@@ -77,24 +79,6 @@ pub fn render_multidoc_diff<W: Write>(
                 fields,
                 differences,
             } => {
-                let differences: Vec<_> = differences
-                    .into_iter()
-                    .filter(|diff| {
-                        diff.path().is_none_or(|path| {
-                            !ignore.iter().any(|path_match| path_match.matches(path))
-                        })
-                    })
-                    .collect();
-
-                let differences = if !ignore_moved {
-                    differences
-                } else {
-                    differences
-                        .into_iter()
-                        .filter(|diff| !matches!(diff, Difference::Moved { .. }))
-                        .collect()
-                };
-
                 let header = changed_header(&l, &r, fields, max_width, &ctx.theme).join("\n");
                 writeln!(writer, "{header}")?;
 
@@ -110,6 +94,43 @@ pub fn render_multidoc_diff<W: Write>(
         }
     }
     Ok(())
+}
+
+/// Removes ignored differences from changed documents and drops any changed
+/// document that has no differences left.
+fn filter_differences(
+    differences: Vec<DocDifference>,
+    ignore_moved: bool,
+    ignore: &[IgnorePath],
+) -> Vec<DocDifference> {
+    differences
+        .into_iter()
+        .filter_map(|d| match d {
+            DocDifference::Changed {
+                left,
+                right,
+                fields,
+                differences,
+            } => {
+                let differences: Vec<_> = differences
+                    .into_iter()
+                    .filter(|diff| !(ignore_moved && matches!(diff, Difference::Moved { .. })))
+                    .filter(|diff| {
+                        diff.path().is_none_or(|path| {
+                            !ignore.iter().any(|path_match| path_match.matches(path))
+                        })
+                    })
+                    .collect();
+                (!differences.is_empty()).then_some(DocDifference::Changed {
+                    left,
+                    right,
+                    fields,
+                    differences,
+                })
+            }
+            other => Some(other),
+        })
+        .collect()
 }
 
 fn changed_header(
