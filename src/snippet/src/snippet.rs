@@ -1736,14 +1736,14 @@ mod test {
         let content = render_removal(&ctx(), path, value, &left_doc, &right_doc);
 
         expect![[r#"
-            Removed: .people[2]:                                                            
+            Removed: .people[1]:                                                            
             │   1 │ [dim]people:                        [/] │   1 │ [dim]people:                        [/] 
             │   2 │ [dim]  - name: Alice                [/] │   2 │ [dim]  - name: Alice                [/] 
             │   3 │ [dim]    age: 25                    [/] │   3 │ [dim]    age: 25                    [/] 
-            │   4 │ [dim]  - name: Bob                  [/] │   4 │ [dim]  - name: Charlie              [/] 
-            │   5 │ [dim]    age: 30                    [/] │   5 │ [dim]    age: 35                    [/] 
-            │   6 │ [red]  - name: Charlie              [/] │     │                                 
-            │   7 │ [red]    age: 35                    [/] │     │                                 "#]]
+            │   4 │ [red]  - name: Bob                  [/] │     │                                 
+            │   5 │ [red]    age: 30                    [/] │     │                                 
+            │   6 │ [dim]  - name: Charlie              [/] │   4 │ [dim]  - name: Charlie              [/] 
+            │   7 │ [dim]    age: 35                    [/] │   5 │ [dim]    age: 35                    [/] "#]]
         .assert_eq(content.as_str());
     }
 
@@ -1783,14 +1783,14 @@ mod test {
         let content = render_removal(&ctx(), path, value, &left_doc, &right_doc);
 
         expect![[r#"
-            Removed: .people[2]:                                                            
+            Removed: .people[0]:                                                            
             │   1 │ [dim]people:                        [/] │   1 │ [dim]people:                        [/] 
-            │   2 │ [dim]  - name: First Person         [/] │   2 │ [dim]  - name: Second Person        [/] 
-            │   3 │ [dim]    age: 20                    [/] │   3 │ [dim]    age: 30                    [/] 
-            │   4 │ [dim]  - name: Second Person        [/] │   4 │ [dim]  - name: Third Person         [/] 
-            │   5 │ [dim]    age: 30                    [/] │   5 │ [dim]    age: 40                    [/] 
-            │   6 │ [red]  - name: Third Person         [/] │     │                                 
-            │   7 │ [red]    age: 40                    [/] │     │                                 "#]]
+            │   2 │ [red]  - name: First Person         [/] │     │                                 
+            │   3 │ [red]    age: 20                    [/] │     │                                 
+            │   4 │ [dim]  - name: Second Person        [/] │   2 │ [dim]  - name: Second Person        [/] 
+            │   5 │ [dim]    age: 30                    [/] │   3 │ [dim]    age: 30                    [/] 
+            │   6 │ [dim]  - name: Third Person         [/] │   4 │ [dim]  - name: Third Person         [/] 
+            │   7 │ [dim]    age: 40                    [/] │   5 │ [dim]    age: 40                    [/] "#]]
         .assert_eq(content.as_str());
     }
 

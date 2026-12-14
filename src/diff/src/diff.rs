@@ -257,56 +257,48 @@ struct MatchingOutcome {
     changed: Vec<(usize, usize, Vec<Difference>)>,
 }
 
-/// Take in a matrix of differences and produce a set of indices that minimize it
-// TODO: Break down this complex function into smaller, more manageable pieces
+/// Take in a matrix of differences and pair up left and right indices so that
+/// the total amount of differences stays small.
+///
+/// Pairs are ranked globally (not per left element) by how many differences they
+/// have, so an identical element always wins over a merely similar one. Ties
+/// prefer pairs that kept their position, then pairs that moved the least.
 fn minimize_differences(matrix: &DiffMatrix) -> MatchingOutcome {
-    let mut changed: Vec<(usize, usize, Vec<Difference>)> = Vec::new();
-    let mut moved: Vec<(usize, usize)> = Vec::new();
-    // this is getting stupid... I need to track these better...
-    let mut unmoved: Vec<usize> = Vec::new();
+    let left_len = matrix.len();
+    let right_len = matrix.first().map_or(0, |m| m.len());
 
-    let mut used_right_indexes = Vec::new();
-    let mut used_left_indexes = Vec::new();
+    let mut candidates: Vec<(usize, usize)> = (0..left_len)
+        .flat_map(|ldx| (0..right_len).map(move |rdx| (ldx, rdx)))
+        .collect();
+    candidates.sort_by_key(|&(ldx, rdx)| (matrix[ldx][rdx].len(), ldx.abs_diff(rdx), ldx));
 
-    'outer: for (ldx, right_values) in matrix.iter().enumerate() {
-        let mut right_idx_and_diff: Vec<_> = right_values.iter().enumerate().collect();
-        // Sort by amount of differences, most similar (0 difference) to the most different
-        right_idx_and_diff.sort_by_key(|(_, diff)| diff.len());
+    let mut used_left = vec![false; left_len];
+    let mut used_right = vec![false; right_len];
+    let mut pairs = Vec::new();
+    for (ldx, rdx) in candidates {
+        if used_left[ldx] || used_right[rdx] {
+            continue;
+        }
+        used_left[ldx] = true;
+        used_right[rdx] = true;
+        pairs.push((ldx, rdx));
+    }
+    pairs.sort();
 
-        for (rdx, diffs) in right_idx_and_diff {
-            // Pick the least different index that has not been used yet
-            if !used_right_indexes.contains(&rdx) {
-                if diffs.is_empty() {
-                    if ldx == rdx {
-                        unmoved.push(ldx);
-                    } else {
-                        moved.push((ldx, rdx));
-                    }
-                    used_left_indexes.push(ldx);
-                    used_right_indexes.push(rdx);
-                } else {
-                    changed.push((ldx, rdx, diffs.clone()));
-                    used_right_indexes.push(rdx);
-                    used_left_indexes.push(ldx);
-                }
-                // found a match, so we can move on!
-                continue 'outer;
-            }
+    let mut moved = Vec::new();
+    let mut changed = Vec::new();
+    for (ldx, rdx) in pairs {
+        let diffs = &matrix[ldx][rdx];
+        if !diffs.is_empty() {
+            changed.push((ldx, rdx, diffs.clone()));
+        } else if ldx != rdx {
+            moved.push((ldx, rdx));
         }
     }
-    // removed and added indexes are the ones that are neither changed nor morved
-    let removed_indexes: Vec<_> = (0..matrix.len())
-        .filter(|ldx| !used_left_indexes.contains(ldx))
-        .collect();
-
-    let len = matrix.first().map_or(0, |m| m.len());
-    let added_indexes: Vec<_> = (0..len)
-        .filter(|rdx| !used_right_indexes.contains(rdx))
-        .collect();
 
     MatchingOutcome {
-        added: added_indexes,
-        removed: removed_indexes,
+        added: (0..right_len).filter(|&rdx| !used_right[rdx]).collect(),
+        removed: (0..left_len).filter(|&ldx| !used_left[ldx]).collect(),
         moved,
         changed,
     }
@@ -1028,5 +1020,47 @@ mod tests {
             ]
         "#]]
         .assert_debug_eq(&differences);
+    }
+
+    #[test]
+    fn identical_elements_win_over_similar_ones_in_dynamic_arrays() {
+        // Earlier elements used to greedily claim the most similar right element,
+        // stealing it from a later element that was identical to it.
+        let left = saphyr::MarkedYamlOwned::load_from_str(indoc! {r#"
+        env:
+          - name: K8S_POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: POSTGRES_APP_DB
+            value: organisations
+        "#})
+        .unwrap();
+
+        let right = saphyr::MarkedYamlOwned::load_from_str(indoc! {r#"
+        env:
+          - name: POSTGRES_APP_DB
+            value: organisations
+        "#})
+        .unwrap();
+
+        let mut ctx = Context::new();
+        ctx.array_ordering = ArrayOrdering::Dynamic;
+        let differences = diff(ctx, &left[0], &right[0]);
+
+        let summary: Vec<String> = differences
+            .iter()
+            .map(|d| match d {
+                Difference::Added { path, .. } => format!("added {path}"),
+                Difference::Removed { path, .. } => format!("removed {path}"),
+                Difference::Changed { path, .. } => format!("changed {path:?}"),
+                Difference::Moved {
+                    original_path,
+                    new_path,
+                } => format!("moved {original_path} -> {new_path}"),
+            })
+            .collect();
+
+        assert_eq!(summary, vec!["removed .env[0]", "moved .env[1] -> .env[0]"]);
     }
 }
