@@ -116,9 +116,10 @@ fn filter_differences(
                     .into_iter()
                     .filter(|diff| !(ignore_moved && matches!(diff, Difference::Moved { .. })))
                     .filter(|diff| {
-                        diff.path().is_none_or(|path| {
-                            !ignore.iter().any(|path_match| path_match.matches(path))
-                        })
+                        !diff
+                            .paths()
+                            .into_iter()
+                            .any(|path| ignore.iter().any(|path_match| path_match.matches(path)))
                     })
                     .collect();
                 (!differences.is_empty()).then_some(DocDifference::Changed {
@@ -185,16 +186,31 @@ pub fn render(
     let mut buf = String::new();
     for d in differences {
         match d {
-            Difference::Added { path, value } => {
-                let added = render_added(ctx, path, value, left_doc, right_doc);
+            Difference::Added {
+                path,
+                counterpart_parent,
+                value,
+            } => {
+                let added = render_added(ctx, path, counterpart_parent, value, left_doc, right_doc);
                 writeln!(&mut buf, "{added}").unwrap();
             }
-            Difference::Removed { path, value } => {
-                let output = render_removal(ctx, path, value, left_doc, right_doc);
+            Difference::Removed {
+                path,
+                counterpart_parent,
+                value,
+            } => {
+                let output =
+                    render_removal(ctx, path, counterpart_parent, value, left_doc, right_doc);
                 writeln!(&mut buf, "{output}").unwrap();
             }
-            Difference::Changed { path, left, right } => {
-                let combined = render_difference(ctx, path, left, left_doc, right, right_doc);
+            Difference::Changed {
+                left_path,
+                right_path,
+                left,
+                right,
+            } => {
+                let combined =
+                    render_difference(ctx, left_path, right_path, left, left_doc, right, right_doc);
                 writeln!(&mut buf, "{combined}").unwrap();
             }
             Difference::Moved {

@@ -284,6 +284,7 @@ struct Rendered {
 pub fn render_removal(
     ctx: &RenderContext,
     path_to_change: NonEmptyPath,
+    counterpart_parent: Path,
     removal: Entry,
     left_doc: &YamlSource,
     right_doc: &YamlSource,
@@ -292,6 +293,7 @@ pub fn render_removal(
     render_change(
         ctx,
         path_to_change,
+        counterpart_parent,
         removal,
         left_doc,
         right_doc,
@@ -303,6 +305,7 @@ pub fn render_removal(
 pub fn render_added(
     ctx: &RenderContext,
     path_to_change: NonEmptyPath,
+    counterpart_parent: Path,
     addition: Entry,
     left_doc: &YamlSource,
     right_doc: &YamlSource,
@@ -311,6 +314,7 @@ pub fn render_added(
     render_change(
         ctx,
         path_to_change,
+        counterpart_parent,
         addition,
         left_doc,
         right_doc,
@@ -325,9 +329,13 @@ enum ChangeType {
     Addition,
 }
 
+/// `path_to_change` points into the document that has the entry,
+/// `counterpart_parent` to the entry's parent in the document that has the gap.
+#[allow(clippy::too_many_arguments)]
 fn render_change(
     ctx: &RenderContext,
     path_to_change: NonEmptyPath,
+    counterpart_parent: Path,
     changed_yaml: Entry,
     left_doc: &YamlSource,
     right_doc: &YamlSource,
@@ -363,6 +371,7 @@ fn render_change(
         larger_document,
         gapped_document,
         path_to_change,
+        counterpart_parent,
         primary_row_count,
         gap_size,
         ctx.theme.dimmed.clone(),
@@ -433,11 +442,13 @@ fn render_primary_side(
     column
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_secondary_side(
     ctx: &RenderContext,
     primary_doc: &YamlSource,
     secondary_doc: &YamlSource,
     path_to_changed_node: NonEmptyPath,
+    counterpart_parent: Path,
     primary_row_count: usize,
     gap_size: usize,
     unchanged: Highlight,
@@ -447,8 +458,13 @@ fn render_secondary_side(
     let pair = ColumnPair::new(ctx.max_width);
     let mut column = pair.column();
 
-    let gap_start =
-        gap_start(primary_doc, secondary_doc, path_to_changed_node).unwrap_or(Line::one());
+    let gap_start = gap_start(
+        primary_doc,
+        secondary_doc,
+        path_to_changed_node,
+        counterpart_parent,
+    )
+    .unwrap_or(Line::one());
     log::debug!("The gap should be right after: {gap_start}");
     let start = (gap_start + 1).saturating_sub(ctx.lines_before);
     let end: Line = gap_start + ctx.lines_after + 1;
@@ -521,16 +537,26 @@ fn adjust_path_for_secondary(path: &Path, parent_data: &YamlDataOwned<MarkedYaml
 /// e.g. if the path to the change is `.people.3`
 /// the surround nodes could be (.people.2, .people.4)
 /// but who knows if the array has sufficient elements?!
+///
+/// `path_to_change` points into the primary document, `secondary_parent` to the
+/// changed node's parent in the secondary document. The two can differ when
+/// array elements were matched up across different indices.
 pub fn gap_start(
     primary_doc: &YamlSource,
     secondary_doc: &YamlSource,
     path_to_change: NonEmptyPath,
+    secondary_parent: Path,
 ) -> Option<Line> {
     let parent = path_to_change.parent();
     let primary_parent_node = node_in(&primary_doc.yaml, &parent)?;
 
-    let (before_path, after_path) =
-        surrounding_paths(primary_parent_node, parent.clone(), path_to_change.head())?;
+    // The neighbours are found in the primary document but looked up in the
+    // secondary one, so build their paths from the secondary parent.
+    let (before_path, after_path) = surrounding_paths(
+        primary_parent_node,
+        secondary_parent.clone(),
+        path_to_change.head(),
+    )?;
 
     log::debug!(
         "The before node is {:?}",
@@ -572,9 +598,9 @@ pub fn gap_start(
         } else {
             // Fallback: use parent node's start
             log::debug!("Could not find after node in secondary, falling back to parent");
-            let secondary_parent = node_in(&secondary_doc.yaml, &parent);
+            let secondary_parent_node = node_in(&secondary_doc.yaml, &secondary_parent);
             Some(
-                secondary_parent
+                secondary_parent_node
                     .map(|p| secondary_doc.relative_line(p.span.start.line()))
                     .unwrap_or(Line::one()),
             )
@@ -785,7 +811,7 @@ mod test_gap_start {
         let location = NonEmptyPath::try_from(Path::parse_str(".person.location").unwrap())
             .expect("non-empty path");
 
-        let actual_start = gap_start(&primary, &secondary, location);
+        let actual_start = gap_start(&primary, &secondary, location.clone(), location.parent());
 
         // The split we are looking for is
         // [1] person:
@@ -841,7 +867,7 @@ mod test_gap_start {
             NonEmptyPath::try_from(Path::parse_str(".metadata.annotations.this_is").unwrap())
                 .expect("non-empty path");
 
-        let actual_start = gap_start(&primary, &secondary, location);
+        let actual_start = gap_start(&primary, &secondary, location.clone(), location.parent());
 
         assert_eq!(actual_start, Some(Line::new(9).unwrap()));
     }
@@ -867,7 +893,7 @@ mod test_gap_start {
         .remove(0);
 
         let path = NonEmptyPath::try_from(Path::parse_str(".ghost.field").unwrap()).unwrap();
-        assert!(gap_start(&doc, &doc, path).is_none());
+        assert!(gap_start(&doc, &doc, path.clone(), path.parent()).is_none());
     }
 
     #[test]
@@ -891,7 +917,7 @@ mod test_gap_start {
             Segment::Field("name".to_string()),
         ])
         .unwrap();
-        assert!(gap_start(&doc, &doc, path).is_none());
+        assert!(gap_start(&doc, &doc, path.clone(), path.parent()).is_none());
     }
 
     #[test]
@@ -913,13 +939,14 @@ mod test_gap_start {
         let path =
             NonEmptyPath::try_new(vec![Segment::Field("data".to_string()), Segment::Index(0)])
                 .unwrap();
-        assert!(gap_start(&doc, &doc, path).is_none());
+        assert!(gap_start(&doc, &doc, path.clone(), path.parent()).is_none());
     }
 }
 
 pub fn render_difference(
     ctx: &RenderContext,
-    path_to_change: Option<NonEmptyPath>,
+    left_path: Option<NonEmptyPath>,
+    right_path: Option<NonEmptyPath>,
     left_yaml: MarkedYamlOwned,
     left_doc: &YamlSource,
     right_yaml: MarkedYamlOwned,
@@ -927,9 +954,16 @@ pub fn render_difference(
 ) -> String {
     let pair = ColumnPair::new(ctx.max_width);
 
-    let title = match &path_to_change {
-        Some(path) => format!("Changed: {}:", ctx.theme.header(&path.to_string())),
-        None => "Changed:".to_string(),
+    let title = match (&left_path, &right_path) {
+        (Some(l), Some(r)) if l != r => format!(
+            "Changed: {} → {}:",
+            ctx.theme.header(&l.to_string()),
+            ctx.theme.header(&r.to_string())
+        ),
+        (Some(path), _) | (None, Some(path)) => {
+            format!("Changed: {}:", ctx.theme.header(&path.to_string()))
+        }
+        (None, None) => "Changed:".to_string(),
     };
 
     let (mut left, mut right) =
@@ -1183,6 +1217,50 @@ mod test {
         }
     }
 
+    #[test]
+    fn addition_inside_an_element_that_moved_is_placed_in_both_documents() {
+        let left_doc = yaml_source(indoc! {r#"
+            ---
+            containers:
+              - name: app
+                image: app:v1
+              - name: proxy
+                image: proxy:v1
+            "#});
+
+        let right_doc = yaml_source(indoc! {r#"
+            ---
+            containers:
+              - name: proxy
+                image: proxy:v1
+              - name: app
+                image: app:v1
+                ports:
+                  - 80
+            "#});
+
+        let mut diff_ctx = Context::default();
+        diff_ctx.array_ordering = ArrayOrdering::Dynamic;
+        let differences: Vec<_> = diff(diff_ctx, &left_doc.yaml, &right_doc.yaml)
+            .into_iter()
+            .filter(|d| matches!(d, Difference::Added { .. }))
+            .collect();
+
+        let content = render(&ctx(), &left_doc, &right_doc, differences);
+
+        expect![[r#"
+            Added: [bold].containers[1].ports[/]:                                           
+            │   1 │ [dim]containers:                    [/] │   1 │ [dim]containers:                    [/] 
+            │   2 │ [dim]  - name: app                  [/] │   2 │ [dim]  - name: proxy                [/] 
+            │   3 │ [dim]    image: app:v1              [/] │   3 │ [dim]    image: proxy:v1            [/] 
+            │     │                                 │   4 │ [dim]  - name: app                  [/] 
+            │     │                                 │   5 │ [dim]    image: app:v1              [/] 
+            │   4 │ [dim]  - name: proxy                [/] │   6 │ [green]    ports:                     [/] 
+            │   5 │ [dim]    image: proxy:v1            [/] │   7 │ [green]      - 80                     [/] 
+
+        "#]].assert_eq(content.as_str());
+    }
+
     fn yaml_source(yaml: &'static str) -> YamlSource {
         let mut docs =
             read_doc(yaml, &camino::Utf8PathBuf::new()).expect("to have parsed properly");
@@ -1206,10 +1284,24 @@ mod test {
         let mut differences = diff(Context::default(), &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Changed { path, left, right } = first else {
+        let Difference::Changed {
+            left_path,
+            right_path,
+            left,
+            right,
+        } = first
+        else {
             panic!("Should have gotten a Change");
         };
-        let content = render_difference(&ctx(), path, left, &left_doc, right, &right_doc);
+        let content = render_difference(
+            &ctx(),
+            left_path,
+            right_path,
+            left,
+            &left_doc,
+            right,
+            &right_doc,
+        );
 
         expect![[r#"
             Changed: [bold].person.name[/]:                                                 
@@ -1242,12 +1334,26 @@ mod test {
         let mut differences = diff(Context::default(), &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Changed { path, left, right } = first else {
+        let Difference::Changed {
+            left_path,
+            right_path,
+            left,
+            right,
+        } = first
+        else {
             panic!("Should have gotten a Change");
         };
 
         // `ctx()` has `word_wise_diff: true`
-        let content = render_difference(&ctx(), path, left, &left_doc, right, &right_doc);
+        let content = render_difference(
+            &ctx(),
+            left_path,
+            right_path,
+            left,
+            &left_doc,
+            right,
+            &right_doc,
+        );
 
         // Every row after the title must start with a line-number gutter. The
         // newlines inside the block scalar currently leak into a single row and
@@ -1302,12 +1408,26 @@ mod test {
         let mut differences = diff(Context::default(), &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Changed { path, left, right } = first else {
+        let Difference::Changed {
+            left_path,
+            right_path,
+            left,
+            right,
+        } = first
+        else {
             panic!("Should have gotten a Change");
         };
 
         // `ctx()` has `word_wise_diff: true`, `lines_before: 5` and `lines_after: 5`
-        let content = render_difference(&ctx(), path, left, &left_doc, right, &right_doc);
+        let content = render_difference(
+            &ctx(),
+            left_path,
+            right_path,
+            left,
+            &left_doc,
+            right,
+            &right_doc,
+        );
 
         assert!(
             content.contains("[yellow]20[/]") && content.contains("[yellow]75[/]"),
@@ -1428,10 +1548,22 @@ mod test {
         let mut differences = diff(diff_ctx, &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Added { path, value } = first else {
+        let Difference::Added {
+            path,
+            counterpart_parent,
+            value,
+        } = first
+        else {
             panic!("Should have gotten an Addition");
         };
-        let content = render_added(&ctx(), path, value, &left_doc, &right_doc);
+        let content = render_added(
+            &ctx(),
+            path,
+            counterpart_parent,
+            value,
+            &left_doc,
+            &right_doc,
+        );
 
         expect![[r#"
             Added: [bold].people[1][/]:                                                     
@@ -1474,10 +1606,22 @@ mod test {
         let mut differences = diff(diff_ctx, &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Added { path, value } = first else {
+        let Difference::Added {
+            path,
+            counterpart_parent,
+            value,
+        } = first
+        else {
             panic!("Should have gotten an Addition, got: {:?}", first);
         };
-        let content = render_added(&ctx(), path, value, &left_doc, &right_doc);
+        let content = render_added(
+            &ctx(),
+            path,
+            counterpart_parent,
+            value,
+            &left_doc,
+            &right_doc,
+        );
 
         // The gap on the left should align with the new element on the right
         // Both sides should show the `people:` array context
@@ -1538,14 +1682,26 @@ mod test {
         let mut differences = diff(diff_ctx, &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Added { path, value } = first else {
+        let Difference::Added {
+            path,
+            counterpart_parent,
+            value,
+        } = first
+        else {
             panic!("Should have gotten an Addition, got: {:?}", first);
         };
 
         // Verify the path is what we expect
         assert_eq!(path.to_string(), ".spec.template.spec.containers[0].env[0]");
 
-        let content = render_added(&ctx(), path, value, &left_doc, &right_doc);
+        let content = render_added(
+            &ctx(),
+            path,
+            counterpart_parent,
+            value,
+            &left_doc,
+            &right_doc,
+        );
 
         // The left side should show the area around the `env:` array,
         // NOT the beginning of the file (line 1)
@@ -1730,10 +1886,22 @@ mod test {
         let mut differences = diff(diff_ctx, &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Removed { path, value } = first else {
+        let Difference::Removed {
+            path,
+            counterpart_parent,
+            value,
+        } = first
+        else {
             panic!("Should have gotten a Removal, got: {:?}", first);
         };
-        let content = render_removal(&ctx(), path, value, &left_doc, &right_doc);
+        let content = render_removal(
+            &ctx(),
+            path,
+            counterpart_parent,
+            value,
+            &left_doc,
+            &right_doc,
+        );
 
         expect![[r#"
             Removed: .people[1]:                                                            
@@ -1776,11 +1944,23 @@ mod test {
         let mut differences = diff(diff_ctx, &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Removed { path, value } = first else {
+        let Difference::Removed {
+            path,
+            counterpart_parent,
+            value,
+        } = first
+        else {
             panic!("Should have gotten a Removal, got: {:?}", first);
         };
 
-        let content = render_removal(&ctx(), path, value, &left_doc, &right_doc);
+        let content = render_removal(
+            &ctx(),
+            path,
+            counterpart_parent,
+            value,
+            &left_doc,
+            &right_doc,
+        );
 
         expect![[r#"
             Removed: .people[0]:                                                            
@@ -2025,11 +2205,23 @@ mod test {
         let mut differences = diff(diff_ctx, &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Removed { path, value } = first else {
+        let Difference::Removed {
+            path,
+            counterpart_parent,
+            value,
+        } = first
+        else {
             panic!("Should have gotten a Removal, got: {:?}", first);
         };
 
-        let content = render_removal(&ctx(), path, value, &left_doc, &right_doc);
+        let content = render_removal(
+            &ctx(),
+            path,
+            counterpart_parent,
+            value,
+            &left_doc,
+            &right_doc,
+        );
 
         expect![[r#"
             Removed: .items[2]:                                                             
@@ -2059,7 +2251,13 @@ mod test {
 
         let mut differences = diff(Context::default(), &left_doc.yaml, &right_doc.yaml);
         let first = differences.remove(0);
-        let Difference::Changed { path, left, right } = first else {
+        let Difference::Changed {
+            left_path,
+            right_path,
+            left,
+            right,
+        } = first
+        else {
             panic!("Should have gotten a Change");
         };
 
@@ -2068,7 +2266,9 @@ mod test {
         ctx.lines_before = 1;
         ctx.lines_after = 0;
 
-        let content = render_difference(&ctx, path, left, &left_doc, right, &right_doc);
+        let content = render_difference(
+            &ctx, left_path, right_path, left, &left_doc, right, &right_doc,
+        );
 
         // Only 1 line before the changed line, no lines after
         expect![[r#"
@@ -2097,7 +2297,13 @@ mod test {
 
         let mut differences = diff(Context::default(), &left_doc.yaml, &right_doc.yaml);
         let first = differences.remove(0);
-        let Difference::Changed { path, left, right } = first else {
+        let Difference::Changed {
+            left_path,
+            right_path,
+            left,
+            right,
+        } = first
+        else {
             panic!("Should have gotten a Change");
         };
 
@@ -2106,7 +2312,9 @@ mod test {
         ctx.lines_before = 0;
         ctx.lines_after = 1;
 
-        let content = render_difference(&ctx, path, left, &left_doc, right, &right_doc);
+        let content = render_difference(
+            &ctx, left_path, right_path, left, &left_doc, right, &right_doc,
+        );
 
         // No lines before, 1 line after the changed line
         expect![[r#"
@@ -2186,11 +2394,23 @@ mod test {
         let mut differences = diff(diff_ctx, &left_doc.yaml, &right_doc.yaml);
 
         let first = differences.remove(0);
-        let Difference::Added { path, value } = first else {
+        let Difference::Added {
+            path,
+            counterpart_parent,
+            value,
+        } = first
+        else {
             panic!("Should have gotten an Addition, got: {:?}", first);
         };
 
-        let content = render_added(&ctx(), path, value, &left_doc, &right_doc);
+        let content = render_added(
+            &ctx(),
+            path,
+            counterpart_parent,
+            value,
+            &left_doc,
+            &right_doc,
+        );
 
         expect![[r#"
             Added: [bold].items[2][/]:                                                      

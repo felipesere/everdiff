@@ -30,35 +30,56 @@ impl Entry {
     }
 }
 
+/// Array elements can be matched up across different indices (see
+/// [`ArrayOrdering::Dynamic`]), so the same node can live at different paths in
+/// the left and the right document. Every path below states which document it
+/// belongs to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Difference {
     Added {
+        /// Where the entry is in the right document.
         path: NonEmptyPath,
+        /// Where the entry's parent is in the left document.
+        counterpart_parent: Path,
         value: Entry,
     },
     Removed {
+        /// Where the entry is in the left document.
         path: NonEmptyPath,
+        /// Where the entry's parent is in the right document.
+        counterpart_parent: Path,
         value: Entry,
     },
     Changed {
         /// `None` when the change is at the document root (no key to navigate to it).
-        path: Option<NonEmptyPath>,
+        left_path: Option<NonEmptyPath>,
+        /// `None` when the change is at the document root (no key to navigate to it).
+        right_path: Option<NonEmptyPath>,
         left: saphyr::MarkedYamlOwned,
         right: saphyr::MarkedYamlOwned,
     },
     Moved {
+        /// Where the element is in the left document.
         original_path: NonEmptyPath,
+        /// Where the element is in the right document.
         new_path: NonEmptyPath,
     },
 }
 
 impl Difference {
-    pub fn path(&self) -> Option<&NonEmptyPath> {
+    /// All paths of this difference, in the left document and/or in the right one.
+    pub fn paths(&self) -> Vec<&NonEmptyPath> {
         match self {
-            Difference::Added { path, .. } => Some(path),
-            Difference::Removed { path, .. } => Some(path),
-            Difference::Changed { path, .. } => path.as_ref(),
-            Difference::Moved { original_path, .. } => Some(original_path),
+            Difference::Added { path, .. } | Difference::Removed { path, .. } => vec![path],
+            Difference::Changed {
+                left_path,
+                right_path,
+                ..
+            } => left_path.iter().chain(right_path.iter()).collect(),
+            Difference::Moved {
+                original_path,
+                new_path,
+            } => vec![original_path, new_path],
         }
     }
 }
@@ -71,14 +92,19 @@ pub enum ArrayOrdering {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Context {
-    path: Path,
+    /// Where we are in the left document.
+    left_path: Path,
+    /// Where we are in the right document. Only differs from `left_path` once
+    /// array elements at different indices have been matched up.
+    right_path: Path,
     pub array_ordering: ArrayOrdering,
 }
 
 impl Default for Context {
     fn default() -> Self {
         Self {
-            path: Path::default(),
+            left_path: Path::default(),
+            right_path: Path::default(),
             array_ordering: ArrayOrdering::Fixed,
         }
     }
@@ -90,8 +116,18 @@ impl Context {
     }
 
     pub fn for_key(&self, key: impl Into<Segment>) -> Context {
+        let key = key.into();
         let mut copy = self.clone();
-        copy.path = self.path.push(key);
+        copy.left_path = self.left_path.push(key.clone());
+        copy.right_path = self.right_path.push(key);
+        copy
+    }
+
+    /// Descend into array elements that sit at different indices on each side.
+    pub fn for_indices(&self, left_idx: usize, right_idx: usize) -> Context {
+        let mut copy = self.clone();
+        copy.left_path = self.left_path.push(left_idx);
+        copy.right_path = self.right_path.push(right_idx);
         copy
     }
 }
@@ -125,7 +161,8 @@ pub fn diff(
                         debug!("Modified span: {:?}", right_copy.span);
 
                         diffs.push(Difference::Added {
-                            path: ctx.path.push_non_empty(key_segment),
+                            path: ctx.right_path.push_non_empty(key_segment),
+                            counterpart_parent: ctx.left_path.clone(),
                             value: Entry::KV {
                                 key: (*key).clone(),
                                 value: (*addition).clone(),
@@ -141,7 +178,8 @@ pub fn diff(
                         debug!("Modified span: {:?}", left_copy.span);
 
                         diffs.push(Difference::Removed {
-                            path: ctx.path.push_non_empty(key_segment),
+                            path: ctx.left_path.push_non_empty(key_segment),
+                            counterpart_parent: ctx.right_path.clone(),
                             value: Entry::KV {
                                 key: (*key).clone(),
                                 value: (*removal).clone(),
@@ -166,14 +204,16 @@ pub fn diff(
                             unreachable!("the index must be from either left or right!")
                         }
                         (None, Some(addition)) => diffs.push(Difference::Added {
-                            path: ctx.path.push_non_empty(idx),
+                            path: ctx.right_path.push_non_empty(idx),
+                            counterpart_parent: ctx.left_path.clone(),
                             value: Entry::ArrayElement {
                                 index: idx as u32,
                                 value: (*addition).clone(),
                             },
                         }),
                         (Some(removal), None) => diffs.push(Difference::Removed {
-                            path: ctx.path.push_non_empty(idx),
+                            path: ctx.left_path.push_non_empty(idx),
+                            counterpart_parent: ctx.right_path.clone(),
                             value: Entry::ArrayElement {
                                 index: idx as u32,
                                 value: (*removal).clone(),
@@ -193,7 +233,7 @@ pub fn diff(
                 for (ldx, left_value) in left_elements.iter().enumerate() {
                     for (rdx, right_value) in right_elements.iter().enumerate() {
                         difference_matrix[ldx][rdx] =
-                            diff(ctx.for_key(ldx), left_value, right_value);
+                            diff(ctx.for_indices(ldx, rdx), left_value, right_value);
                     }
                 }
 
@@ -207,7 +247,8 @@ pub fn diff(
                 let mut diffs = Vec::new();
                 for idx in removed {
                     diffs.push(Difference::Removed {
-                        path: ctx.path.push_non_empty(idx),
+                        path: ctx.left_path.push_non_empty(idx),
+                        counterpart_parent: ctx.right_path.clone(),
                         value: Entry::ArrayElement {
                             index: idx as u32,
                             value: left_elements[idx].clone(),
@@ -217,7 +258,8 @@ pub fn diff(
 
                 for idx in added {
                     diffs.push(Difference::Added {
-                        path: ctx.path.push_non_empty(idx),
+                        path: ctx.right_path.push_non_empty(idx),
+                        counterpart_parent: ctx.left_path.clone(),
                         value: Entry::ArrayElement {
                             index: idx as u32,
                             value: right_elements[idx].clone(),
@@ -227,8 +269,8 @@ pub fn diff(
 
                 for (ldx, rdx) in moved {
                     diffs.push(Difference::Moved {
-                        original_path: ctx.path.push_non_empty(ldx),
-                        new_path: ctx.path.push_non_empty(rdx),
+                        original_path: ctx.left_path.push_non_empty(ldx),
+                        new_path: ctx.right_path.push_non_empty(rdx),
                     });
                 }
 
@@ -240,7 +282,8 @@ pub fn diff(
         (left, right) if left == right => Vec::new(),
         _ => {
             vec![Difference::Changed {
-                path: NonEmptyPath::try_from(ctx.path.clone()).ok(),
+                left_path: NonEmptyPath::try_from(ctx.left_path.clone()).ok(),
+                right_path: NonEmptyPath::try_from(ctx.right_path.clone()).ok(),
                 left: left.clone(),
                 right: right.clone(),
             }]
@@ -337,7 +380,10 @@ mod tests {
         assert_eq!(
             differences,
             vec![Difference::Changed {
-                path: Some(
+                left_path: Some(
+                    NonEmptyPath::try_new(vec![crate::path::Segment::Boolean(true)]).unwrap()
+                ),
+                right_path: Some(
                     NonEmptyPath::try_new(vec![crate::path::Segment::Boolean(true)]).unwrap()
                 ),
                 left: string_value("old_value"),
@@ -356,7 +402,8 @@ mod tests {
         assert_eq!(
             differences,
             vec![Difference::Changed {
-                path: None,
+                left_path: None,
+                right_path: None,
                 left: string_value("hello"),
                 right: string_value("world"),
             }]
@@ -388,7 +435,8 @@ mod tests {
                 right: saphyr::MarkedYamlOwned::from_bare_yaml(saphyr::Yaml::Value(
                     Scalar::Integer(2)
                 )),
-                path: Some(NonEmptyPath::try_new(vec!["foo".into(), "bar".into()]).unwrap())
+                left_path: Some(NonEmptyPath::try_new(vec!["foo".into(), "bar".into()]).unwrap()),
+                right_path: Some(NonEmptyPath::try_new(vec!["foo".into(), "bar".into()]).unwrap()),
             }]
         )
     }
@@ -424,10 +472,12 @@ mod tests {
                     right: saphyr::MarkedYamlOwned::from_bare_yaml(saphyr::Yaml::Value(
                         Scalar::String("x".into())
                     )),
-                    path: Some(NonEmptyPath::try_new(vec!["foo".into(), 0.into()]).unwrap())
+                    left_path: Some(NonEmptyPath::try_new(vec!["foo".into(), 0.into()]).unwrap()),
+                    right_path: Some(NonEmptyPath::try_new(vec!["foo".into(), 0.into()]).unwrap()),
                 },
                 Difference::Added {
                     path: NonEmptyPath::try_new(vec!["foo".into(), 3.into()]).unwrap(),
+                    counterpart_parent: crate::path::Path::from_unchecked(vec!["foo".into()]),
                     value: Entry::ArrayElement {
                         index: 3,
                         value: saphyr::MarkedYamlOwned::from_bare_yaml(saphyr::Yaml::Value(
@@ -462,6 +512,7 @@ mod tests {
             differences,
             vec![Difference::Removed {
                 path: NonEmptyPath::try_new(vec!["foo".into(), 2.into()]).unwrap(),
+                counterpart_parent: crate::path::Path::from_unchecked(vec!["foo".into()]),
                 value: Entry::ArrayElement {
                     index: 2,
                     value: saphyr::MarkedYamlOwned::from_bare_yaml(saphyr::Yaml::Value(
@@ -497,7 +548,8 @@ mod tests {
                 right: saphyr::MarkedYamlOwned::from_bare_yaml(saphyr::Yaml::Value(
                     Scalar::Boolean(false)
                 )),
-                path: Some(NonEmptyPath::try_new(vec!["foo".into(), "bar".into()]).unwrap())
+                left_path: Some(NonEmptyPath::try_new(vec!["foo".into(), "bar".into()]).unwrap()),
+                right_path: Some(NonEmptyPath::try_new(vec!["foo".into(), "bar".into()]).unwrap()),
             },]
         )
     }
@@ -540,6 +592,13 @@ mod tests {
                                 ),
                             ],
                         ),
+                    ),
+                    counterpart_parent: Path(
+                        [
+                            Field(
+                                "foo",
+                            ),
+                        ],
                     ),
                     value: KV {
                         key: MarkedYamlOwned {
@@ -695,6 +754,12 @@ mod tests {
                     "protocol".into()
                 ])
                 .unwrap(),
+                counterpart_parent: crate::path::Path::from_unchecked(vec![
+                    "egress".into(),
+                    0.into(),
+                    "ports".into(),
+                    0.into()
+                ]),
                 value: Entry::KV {
                     key: string_value("protocol"),
                     value: string_value("TCP")
@@ -761,6 +826,13 @@ mod tests {
                                 ),
                             ],
                         ),
+                    ),
+                    counterpart_parent: Path(
+                        [
+                            Field(
+                                "some_list",
+                            ),
+                        ],
                     ),
                     value: ArrayElement {
                         index: 1,
@@ -958,7 +1030,7 @@ mod tests {
                     ),
                 },
                 Changed {
-                    path: Some(
+                    left_path: Some(
                         NonEmptyPath(
                             Path(
                                 [
@@ -967,6 +1039,26 @@ mod tests {
                                     ),
                                     Index(
                                         0,
+                                    ),
+                                    Field(
+                                        "value",
+                                    ),
+                                    Field(
+                                        "doors",
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ),
+                    right_path: Some(
+                        NonEmptyPath(
+                            Path(
+                                [
+                                    Field(
+                                        "some_list",
+                                    ),
+                                    Index(
+                                        3,
                                     ),
                                     Field(
                                         "value",
@@ -1053,7 +1145,7 @@ mod tests {
             .map(|d| match d {
                 Difference::Added { path, .. } => format!("added {path}"),
                 Difference::Removed { path, .. } => format!("removed {path}"),
-                Difference::Changed { path, .. } => format!("changed {path:?}"),
+                Difference::Changed { left_path, .. } => format!("changed {left_path:?}"),
                 Difference::Moved {
                     original_path,
                     new_path,
@@ -1062,5 +1154,69 @@ mod tests {
             .collect();
 
         assert_eq!(summary, vec!["removed .env[0]", "moved .env[1] -> .env[0]"]);
+    }
+
+    #[test]
+    fn nested_differences_of_rematched_elements_use_each_documents_index() {
+        let left = saphyr::MarkedYamlOwned::load_from_str(indoc! {r#"
+        containers:
+          - name: app
+            image: app:v1
+          - name: proxy
+            image: proxy:v1
+        "#})
+        .unwrap();
+
+        let right = saphyr::MarkedYamlOwned::load_from_str(indoc! {r#"
+        containers:
+          - name: proxy
+            image: proxy:v1
+          - name: app
+            image: app:v2
+            ports: [80]
+        "#})
+        .unwrap();
+
+        let mut ctx = Context::new();
+        ctx.array_ordering = ArrayOrdering::Dynamic;
+        let differences = diff(ctx, &left[0], &right[0]);
+
+        let summary: Vec<String> = differences
+            .iter()
+            .map(|d| match d {
+                Difference::Added {
+                    path,
+                    counterpart_parent,
+                    ..
+                } => format!("added {path} (left parent {counterpart_parent})"),
+                Difference::Removed {
+                    path,
+                    counterpart_parent,
+                    ..
+                } => format!("removed {path} (right parent {counterpart_parent})"),
+                Difference::Changed {
+                    left_path,
+                    right_path,
+                    ..
+                } => format!(
+                    "changed {} -> {}",
+                    left_path.as_ref().unwrap(),
+                    right_path.as_ref().unwrap()
+                ),
+                Difference::Moved {
+                    original_path,
+                    new_path,
+                } => format!("moved {original_path} -> {new_path}"),
+            })
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                "moved .containers[1] -> .containers[0]",
+                "changed .containers[0].image -> .containers[1].image",
+                "added .containers[1].ports (left parent .containers[0])",
+            ]
+        );
     }
 }
